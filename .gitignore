@@ -5,6 +5,7 @@
 *.tmp
 *.zip
 *.7z
+*.rar
 *.zst
 *.gz
 *.tar

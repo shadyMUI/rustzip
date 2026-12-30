@@ -2,7 +2,7 @@
 name = "rustzip"
 version = "0.1.0"
 edition = "2024"
-description = "Universal, smart, ultra-fast parallel archiver and extractor (ZIP, 7z, Zstd, XZ, BZip2, Gzip, TAR)"
+description = "Universal, smart, ultra-fast parallel archiver and extractor (ZIP, 7z, Zstd, XZ, BZip2, Gzip, TAR, RAR)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shadyMUI/rustzip"
 homepage = "https://github.com/shadyMUI/rustzip"
@@ -27,14 +27,14 @@ getrandom = "0.2"
 hmac = "0.12"
 libdeflate-sys = "1.27"
 libdeflater = "1.27"
-lzma-rust2 = "0.27"
+lzma-turbo = { version = "0.12", default-features = false, features = ["std", "asm", "crc", "xz", "enc", "native-crypto"] }
 memmap2 = "0.9"
 pbkdf2 = "0.12"
 rayon = "1.12"
-sevenz-rust2 = { version = "0.30", features = ["deflate", "zstd"] }
+sevenz-turbo = { version = "0.31", default-features = false, features = ["aes256", "native-crypto", "bzip2-permissive", "compress", "ppmd", "deflate", "zstd", "lz4"] }
 sha1 = "0.10"
 tar = "0.4"
-zstd = { version = "0.13", features = ["zstdmt"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
 
 [profile.release]
 opt-level = 3

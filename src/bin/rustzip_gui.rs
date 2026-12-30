@@ -94,10 +94,11 @@ mod win_gui {
     const IDC_BTN_LIST: i32 = 112;
     const IDC_LOG: i32 = 113;
 
-    const FORMATS: [(&str, &str); 5] = [
+    const FORMATS: [(&str, &str); 6] = [
         (".zip (Smart)", ".zip"),
         (".tar.zst (Ultra Fast)", ".tar.zst"),
         (".7z (Max Ratio)", ".7z"),
+        (".rar (RAR 5.0)", ".rar"),
         (".tar.gz", ".tar.gz"),
         (".tar.xz", ".tar.xz"),
     ];

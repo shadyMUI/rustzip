@@ -2,6 +2,7 @@ mod compress;
 mod crypto;
 mod formats;
 mod menu;
+mod rar;
 mod smart;
 #[cfg(windows)]
 mod win_io;
@@ -36,7 +37,7 @@ use crate::zip::FxHashSet;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Worker buffers larger than this are freed right after use.
-const KEEP_BUF_LIMIT: usize = 16 << 20;
+const KEEP_BUF_LIMIT: usize = 64 << 20;
 const MIB: usize = 1 << 20;
 /// Streaming buffer chunk for entries exceeding the dynamic RAM budget.
 const STREAM_BUF: usize = 4 << 20;
@@ -45,7 +46,7 @@ const STREAM_BUF: usize = 4 << 20;
 const FUSED_CRC_THRESHOLD: usize = 4 << 20;
 /// Huge single deflated entries at or above this size decompress straight into
 /// a memory-mapped output file on Windows (zero user-space buffer or copy).
-#[allow(dead_code)]
+#[cfg(windows)]
 const DIRECT_MMAP_THRESHOLD: usize = 64 << 20;
 
 const USAGE: &str = "\
@@ -53,13 +54,13 @@ rustzip - universal, smart, ultra-fast parallel archiver & extractor
 
 Supported formats:
   .zip (Store/Deflate/Zip64/AES-256/ZipCrypto)
-  .7z  (LZMA2/LZMA/Deflate/BZip2/PPMd/Zstd/AES-256)
-  .tar.zst/.tzst, .zst (multi-threaded Zstandard)
-  .tar.xz/.txz, .xz    (multi-threaded XZ/LZMA2)
-  .tar.bz2/.tbz2, .bz2 (BZip2)
-  .tar.gz/.tgz, .gz    (gzip)
+  .7z  (LZMA2 MT/LZMA/Deflate/BZip2/PPMd/Zstd/LZ4/AES-256 via sevenz-turbo)
+  .tar.zst/.tzst, .zst (multi-threaded Zstandard, parallel multi-frame decode)
+  .tar.xz/.txz, .xz    (multi-threaded XZ/LZMA2 via lzma-turbo)
+  .tar.bz2/.tbz2, .bz2 (parallel multi-stream BZip2)
+  .tar.gz/.tgz, .gz    (parallel libdeflate multi-member gzip)
   .tar                 (TAR)
-  .rar                 (extract/list via system libarchive when available)
+  .rar                 (native RAR 5.0 create/extract + system rar/libarchive)
 
 Usage:
   rustzip [OPTIONS] <ARCHIVE> [DEST]              Extract (default)
@@ -501,6 +502,7 @@ struct Shared<'a> {
     skipped: AtomicU64,
     verify_crc: bool,
     skip_existing: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     preserve_times: bool,
     verbose: bool,
     test_only: bool,
@@ -1016,6 +1018,7 @@ fn extract_one(
         (raw_comp, e.method, shared.verify_crc)
     };
 
+    #[cfg(windows)]
     let dos_time = if shared.preserve_times {
         Some((e.dos_date, e.dos_time))
     } else {
@@ -1102,12 +1105,11 @@ fn extract_one(
                         }
                     }
                 }
-            } else if !shared.test_only
-                && cfg!(windows)
-                && uncomp_size >= DIRECT_MMAP_THRESHOLD
-                && uncomp_size <= shared.mem.total_mb * MIB
-            {
+            } else {
                 #[cfg(windows)]
+                let done_direct_mmap = if !shared.test_only
+                    && uncomp_size >= DIRECT_MMAP_THRESHOLD
+                    && uncomp_size <= shared.mem.total_mb * MIB
                 {
                     wrote = win_io::write_via_mmap(
                         out_ptr.unwrap(),
@@ -1121,82 +1123,92 @@ fn extract_one(
                         },
                     )
                     .map_err(|err| format!("{}: {err}", e.name))?;
-                }
-            } else if uncomp_size > shared.mem.total_mb * MIB {
-                // Streaming fallback so entries larger than the RAM budget still succeed.
-                let fallback_path = if shared.test_only {
-                    None
+                    true
                 } else {
-                    let mut p = shared.dest.unwrap().to_path_buf();
-                    for part in e.name.split('/') {
-                        p.push(part);
-                    }
-                    Some(p)
+                    false
                 };
-                wrote = extract_stream_deflate(shared, comp, e, check_crc, fallback_path)?;
-            } else {
-                let _permit = if uncomp_size >= MIB {
-                    Some(shared.mem.acquire(uncomp_size))
-                } else {
-                    None
-                };
-                buf.clear();
-                buf.try_reserve(uncomp_size).map_err(|_| {
-                    format!("{}: not enough memory ({uncomp_size} bytes)", e.name)
-                })?;
-                let got = unsafe { dec.deflate_decompress_raw(comp, buf.as_mut_ptr(), uncomp_size) }
-                    .map_err(|err| format!("{}: {err}", e.name))?;
-                if got != uncomp_size {
-                    return Err(format!(
-                        "{}: size mismatch (directory says {uncomp_size}, data has {got})",
-                        e.name
-                    ));
-                }
-                let out = unsafe { std::slice::from_raw_parts(buf.as_ptr(), uncomp_size) };
-                if shared.test_only {
-                    if check_crc && crc32(out) != e.crc32 {
-                        return Err(format!("{}: CRC mismatch", e.name));
-                    }
-                } else {
-                    #[cfg(windows)]
-                    {
-                        if check_crc && out.len() >= FUSED_CRC_THRESHOLD {
-                            wrote = win_io::write_file_fast_fused_crc(
-                                out_ptr.unwrap(),
-                                out,
-                                shared.skip_existing,
-                                dos_time,
-                                e.crc32,
-                            )
-                            .map_err(|err| format!("{}: {err}", e.name))?;
+                #[cfg(not(windows))]
+                let done_direct_mmap = false;
+
+                if !done_direct_mmap {
+                    if uncomp_size > shared.mem.total_mb * MIB {
+                        // Streaming fallback so entries larger than the RAM budget still succeed.
+                        let fallback_path = if shared.test_only {
+                            None
                         } else {
+                            let mut p = shared.dest.unwrap().to_path_buf();
+                            for part in e.name.split('/') {
+                                p.push(part);
+                            }
+                            Some(p)
+                        };
+                        wrote = extract_stream_deflate(shared, comp, e, check_crc, fallback_path)?;
+                    } else {
+                        let _permit = if uncomp_size >= MIB {
+                            Some(shared.mem.acquire(uncomp_size))
+                        } else {
+                            None
+                        };
+                        buf.clear();
+                        buf.try_reserve(uncomp_size).map_err(|_| {
+                            format!("{}: not enough memory ({uncomp_size} bytes)", e.name)
+                        })?;
+                        let got =
+                            unsafe { dec.deflate_decompress_raw(comp, buf.as_mut_ptr(), uncomp_size) }
+                                .map_err(|err| format!("{}: {err}", e.name))?;
+                        if got != uncomp_size {
+                            return Err(format!(
+                                "{}: size mismatch (directory says {uncomp_size}, data has {got})",
+                                e.name
+                            ));
+                        }
+                        let out = unsafe { std::slice::from_raw_parts(buf.as_ptr(), uncomp_size) };
+                        if shared.test_only {
                             if check_crc && crc32(out) != e.crc32 {
                                 return Err(format!("{}: CRC mismatch", e.name));
                             }
-                            wrote = win_io::write_file_fast(
-                                out_ptr.unwrap(),
-                                out,
-                                shared.skip_existing,
-                                dos_time,
-                            )
-                            .map_err(|err| format!("{}: {err}", e.name))?;
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        if check_crc && crc32(out) != e.crc32 {
-                            return Err(format!("{}: CRC mismatch", e.name));
-                        }
-                        let p = out_path.as_ref().unwrap();
-                        if shared.skip_existing && p.exists() {
-                            wrote = false;
                         } else {
-                            fs::write(p, out).map_err(|err| format!("{}: {err}", e.name))?;
+                            #[cfg(windows)]
+                            {
+                                if check_crc && out.len() >= FUSED_CRC_THRESHOLD {
+                                    wrote = win_io::write_file_fast_fused_crc(
+                                        out_ptr.unwrap(),
+                                        out,
+                                        shared.skip_existing,
+                                        dos_time,
+                                        e.crc32,
+                                    )
+                                    .map_err(|err| format!("{}: {err}", e.name))?;
+                                } else {
+                                    if check_crc && crc32(out) != e.crc32 {
+                                        return Err(format!("{}: CRC mismatch", e.name));
+                                    }
+                                    wrote = win_io::write_file_fast(
+                                        out_ptr.unwrap(),
+                                        out,
+                                        shared.skip_existing,
+                                        dos_time,
+                                    )
+                                    .map_err(|err| format!("{}: {err}", e.name))?;
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                if check_crc && crc32(out) != e.crc32 {
+                                    return Err(format!("{}: CRC mismatch", e.name));
+                                }
+                                let p = out_path.as_ref().unwrap();
+                                if shared.skip_existing && p.exists() {
+                                    wrote = false;
+                                } else {
+                                    fs::write(p, out).map_err(|err| format!("{}: {err}", e.name))?;
+                                }
+                            }
+                        }
+                        if uncomp_size >= KEEP_BUF_LIMIT {
+                            buf.shrink_to(0);
                         }
                     }
-                }
-                if uncomp_size >= KEEP_BUF_LIMIT {
-                    buf.shrink_to(0);
                 }
             }
         }

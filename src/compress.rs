@@ -60,6 +60,8 @@ struct InputItem {
 
 enum Payload {
     Bytes(Vec<u8>),
+    /// Zero-copy memory-mapped STORE payload (avoids allocating/copying into RAM).
+    Mmap(Mmap),
     /// Unencrypted stored file streamed directly from disk in a single pass.
     StreamFile(PathBuf),
     /// Huge compressible file streamed via `flate2` DeflateEncoder (zero OOM).
@@ -444,18 +446,25 @@ fn process_item(
     }
 
     // Smart read: avoid mmap overhead for small files, mmap large ones directly.
-    let owned_data: Vec<u8>;
-    let mapped_data: Mmap;
-    let data: &[u8] = if item.size >= MMAP_THRESHOLD {
+    let mut owned_data: Option<Vec<u8>> = None;
+    let mut mapped_data: Option<Mmap> = None;
+    if item.size >= MMAP_THRESHOLD {
         let f = File::open(&item.path)
             .map_err(|e| format!("cannot open {}: {e}", item.path.display()))?;
-        mapped_data = unsafe { Mmap::map(&f) }
+        let m = unsafe { Mmap::map(&f) }
             .map_err(|e| format!("cannot map {}: {e}", item.path.display()))?;
-        &mapped_data
+        mapped_data = Some(m);
     } else {
-        owned_data = fs::read(&item.path)
-            .map_err(|e| format!("cannot read {}: {e}", item.path.display()))?;
-        &owned_data
+        owned_data = Some(
+            fs::read(&item.path)
+                .map_err(|e| format!("cannot read {}: {e}", item.path.display()))?,
+        );
+    }
+
+    let data: &[u8] = if let Some(ref m) = mapped_data {
+        m
+    } else {
+        owned_data.as_deref().unwrap()
     };
 
     let uncomp_size = data.len() as u64;
@@ -482,8 +491,8 @@ fn process_item(
         }
     };
 
-    let (raw_method, raw_payload) = if effective_level == 0 {
-        (0u16, data.to_vec())
+    let (raw_method, compressed_opt): (u16, Option<Vec<u8>>) = if effective_level == 0 {
+        (0u16, None)
     } else {
         let c = match comp {
             Some(existing) if existing.level() == effective_level => existing,
@@ -498,15 +507,19 @@ fn process_item(
         let got = unsafe { c.compress_raw(data, out.as_mut_ptr(), out.capacity()) };
         if got > 0 && (got as u64) < uncomp_size {
             unsafe { out.set_len(got) };
-            (8u16, out)
+            (8u16, Some(out))
         } else {
             // Auto-fallback to STORE: never expand a file.
-            (0u16, data.to_vec())
+            (0u16, None)
         }
     };
 
     if let Some(pw) = password {
-        let enc = crate::crypto::encrypt_aes256(&raw_payload, pw)?;
+        let plain: &[u8] = match &compressed_opt {
+            Some(v) => v.as_slice(),
+            None => data,
+        };
+        let enc = crate::crypto::encrypt_aes256(plain, pw)?;
         Ok(CompressedEntry {
             name: item.archive_name.clone(),
             method: crate::crypto::AES_METHOD,
@@ -520,17 +533,27 @@ fn process_item(
             payload: Payload::Bytes(enc),
         })
     } else {
+        let (comp_size, payload) = match compressed_opt {
+            Some(v) => (v.len() as u64, Payload::Bytes(v)),
+            None => {
+                if let Some(m) = mapped_data {
+                    (uncomp_size, Payload::Mmap(m))
+                } else {
+                    (uncomp_size, Payload::Bytes(owned_data.unwrap()))
+                }
+            }
+        };
         Ok(CompressedEntry {
             name: item.archive_name.clone(),
             method: raw_method,
             aes_actual_method: None,
             crc32: crc,
-            comp_size: raw_payload.len() as u64,
+            comp_size,
             uncomp_size,
             dos_time: item.dos_time,
             dos_date: item.dos_date,
             is_dir: false,
-            payload: Payload::Bytes(raw_payload),
+            payload,
         })
     }
 }
@@ -703,6 +726,15 @@ pub fn run(opts: CompressOpts) -> Result<(), String> {
         return Err("no files found to archive".into());
     }
 
+    // Schedule largest files first so big entries start immediately across all
+    // cores instead of straggling at the tail of a batch (dirs stay first).
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| a.archive_name.cmp(&b.archive_name))
+    });
+
     if let Some(parent) = opts.output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -711,149 +743,242 @@ pub fn run(opts: CompressOpts) -> Result<(), String> {
     }
     let out_file = File::create(&opts.output)
         .map_err(|e| format!("cannot create {}: {e}", opts.output.display()))?;
-    let mut writer = FastWriter::new(out_file);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.jobs)
         .build()
         .map_err(|e| format!("cannot start thread pool: {e}"))?;
 
-    let mut records: Vec<CdRecord> = Vec::with_capacity(items.len());
-    let mut total_uncomp = 0u64;
-    let mut total_comp = 0u64;
-    let mut n_files = 0u64;
-    let mut n_dirs = 0u64;
-    let mut n_stored = 0u64;
-    let mut n_deflated = 0u64;
-
-    // Process in RAM-scaled bounded batches so RAM stays safe on huge trees.
     let batch_budget_bytes = smart::dynamic_compress_batch_bytes();
-    let mut idx = 0usize;
-    while idx < items.len() {
-        let batch_start = idx;
-        let mut batch_bytes = 0u64;
-        while idx < items.len() && (idx - batch_start) < BATCH_MAX_FILES {
-            let sz = items[idx].size;
-            if idx > batch_start && batch_bytes + sz > batch_budget_bytes {
-                break;
-            }
-            batch_bytes += sz;
-            idx += 1;
-        }
-        let batch = &items[batch_start..idx];
+    let pw = opts.password.as_deref();
+    let verbose = opts.verbose;
+    let level = opts.level;
+    let item_count = items.len();
+    let chan_cap = (opts.jobs * 2).clamp(8, 128);
 
-        let pw = opts.password.as_deref();
-        let results: Result<Vec<CompressedEntry>, String> = pool.install(|| {
-            batch
-                .par_iter()
-                .map_init(
-                    || (None::<RawCompressor>, RawCompressor::new(1), Vec::<u8>::new()),
-                    |(comp, probe_comp, probe_buf), item| {
-                        process_item(
+    struct WriteStats {
+        n_files: u64,
+        n_dirs: u64,
+        n_deflated: u64,
+        n_stored: u64,
+        total_uncomp: u64,
+        total_comp: u64,
+        archive_size: u64,
+    }
+
+    // Pipeline compression (Rayon workers) with sequential disk writing (dedicated
+    // writer thread) so NTFS I/O overlaps completely with CPU compression.
+    let res: Result<WriteStats, String> = std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CompressedEntry>(chan_cap);
+
+        let writer_handle = s.spawn(move || -> Result<WriteStats, String> {
+            let mut writer = FastWriter::new(out_file);
+            let mut records: Vec<CdRecord> = Vec::with_capacity(item_count);
+            let mut total_uncomp = 0u64;
+            let mut total_comp = 0u64;
+            let mut n_files = 0u64;
+            let mut n_dirs = 0u64;
+            let mut n_stored = 0u64;
+            let mut n_deflated = 0u64;
+
+            for e in rx {
+                let local_offset = writer.pos();
+                write_local_header(&mut writer, &e)
+                    .map_err(|err| format!("write error: {err}"))?;
+                let (final_crc, final_comp_size) = match &e.payload {
+                    Payload::Bytes(b) => {
+                        if !b.is_empty() {
+                            writer
+                                .write_all(b)
+                                .map_err(|err| format!("write error: {err}"))?;
+                        }
+                        (e.crc32, e.comp_size)
+                    }
+                    Payload::Mmap(m) => {
+                        if !m.is_empty() {
+                            writer
+                                .write_all(m)
+                                .map_err(|err| format!("write error: {err}"))?;
+                        }
+                        (e.crc32, e.comp_size)
+                    }
+                    Payload::StreamFile(src_path) => {
+                        let crc = writer
+                            .stream_store_file(src_path)
+                            .map_err(|err| format!("stream error {}: {err}", src_path.display()))?;
+                        writer
+                            .patch_u32_at(local_offset + 14, crc)
+                            .map_err(|err| format!("header patch error: {err}"))?;
+                        (crc, e.comp_size)
+                    }
+                    Payload::StreamDeflate(src_path, lvl) => {
+                        let (crc, comp_sz) = writer
+                            .stream_deflate_file(src_path, *lvl)
+                            .map_err(|err| {
+                                format!("stream deflate error {}: {err}", src_path.display())
+                            })?;
+                        let header_z64 = e.uncomp_size >= U32_MAX || e.comp_size >= U32_MAX;
+                        writer
+                            .patch_u32_at(local_offset + 14, crc)
+                            .map_err(|err| format!("header patch error: {err}"))?;
+                        if header_z64 {
+                            let z64_comp_off = local_offset + 30 + e.name.len() as u64 + 4 + 8;
+                            writer
+                                .flush()
+                                .map_err(|err| format!("flush error: {err}"))?;
+                            writer
+                                .file
+                                .seek(SeekFrom::Start(z64_comp_off))
+                                .map_err(|err| format!("seek error: {err}"))?;
+                            writer
+                                .file
+                                .write_all(&comp_sz.to_le_bytes())
+                                .map_err(|err| format!("patch error: {err}"))?;
+                            writer
+                                .file
+                                .seek(SeekFrom::Start(writer.pos))
+                                .map_err(|err| format!("seek error: {err}"))?;
+                        } else {
+                            writer
+                                .patch_u32_at(local_offset + 18, comp_sz as u32)
+                                .map_err(|err| format!("header patch error: {err}"))?;
+                        }
+                        (crc, comp_sz)
+                    }
+                };
+                let effective_method = e.aes_actual_method.unwrap_or(e.method);
+                if verbose {
+                    let m = if e.is_dir {
+                        "dir"
+                    } else if e.aes_actual_method.is_some() {
+                        if effective_method == 0 {
+                            "aes+st"
+                        } else {
+                            "aes+df"
+                        }
+                    } else if effective_method == 0 {
+                        "store"
+                    } else {
+                        "deflate"
+                    };
+                    println!(
+                        "  [{m:<7}] {:>10} -> {:>10}  {}",
+                        e.uncomp_size, final_comp_size, e.name
+                    );
+                }
+                if e.is_dir {
+                    n_dirs += 1;
+                } else {
+                    n_files += 1;
+                    if effective_method == 0 {
+                        n_stored += 1;
+                    } else {
+                        n_deflated += 1;
+                    }
+                    total_uncomp += e.uncomp_size;
+                    total_comp += final_comp_size;
+                }
+                records.push(CdRecord {
+                    name: e.name,
+                    method: e.method,
+                    aes_actual_method: e.aes_actual_method,
+                    crc32: final_crc,
+                    comp_size: final_comp_size,
+                    uncomp_size: e.uncomp_size,
+                    dos_time: e.dos_time,
+                    dos_date: e.dos_date,
+                    local_offset,
+                    is_dir: e.is_dir,
+                });
+            }
+
+            write_central_dir(&mut writer, &records)
+                .map_err(|err| format!("write error: {err}"))?;
+            let archive_size = writer.pos();
+            let _ = writer.file.flush();
+            Ok(WriteStats {
+                n_files,
+                n_dirs,
+                n_deflated,
+                n_stored,
+                total_uncomp,
+                total_comp,
+                archive_size,
+            })
+        });
+
+        let mut comp_err: Option<String> = None;
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let batch_start = idx;
+            let mut batch_bytes = 0u64;
+            while idx < items.len() && (idx - batch_start) < BATCH_MAX_FILES {
+                let sz = items[idx].size;
+                if idx > batch_start && batch_bytes + sz > batch_budget_bytes {
+                    break;
+                }
+                batch_bytes += sz;
+                idx += 1;
+            }
+            let batch = &items[batch_start..idx];
+
+            let batch_res: Result<(), String> = pool.install(|| {
+                batch.par_iter().try_for_each_init(
+                    || {
+                        (
+                            None::<RawCompressor>,
+                            RawCompressor::new(1),
+                            Vec::<u8>::new(),
+                            tx.clone(),
+                        )
+                    },
+                    |(comp, probe_comp, probe_buf, sender), item| {
+                        let entry = process_item(
                             item,
-                            opts.level,
+                            level,
                             pw,
                             batch_budget_bytes,
                             comp,
                             probe_comp,
                             probe_buf,
-                        )
+                        )?;
+                        sender
+                            .send(entry)
+                            .map_err(|_| "writer thread exited unexpectedly".to_string())
                     },
                 )
-                .collect()
-        });
-        let entries = results?;
-
-        for e in entries {
-            let local_offset = writer.pos();
-            write_local_header(&mut writer, &e)
-                .map_err(|err| format!("write error: {err}"))?;
-            let (final_crc, final_comp_size) = match &e.payload {
-                Payload::Bytes(b) => {
-                    if !b.is_empty() {
-                        writer
-                            .write_all(b)
-                            .map_err(|err| format!("write error: {err}"))?;
-                    }
-                    (e.crc32, e.comp_size)
-                }
-                Payload::StreamFile(src_path) => {
-                    let crc = writer
-                        .stream_store_file(src_path)
-                        .map_err(|err| format!("stream error {}: {err}", src_path.display()))?;
-                    writer
-                        .patch_u32_at(local_offset + 14, crc)
-                        .map_err(|err| format!("header patch error: {err}"))?;
-                    (crc, e.comp_size)
-                }
-                Payload::StreamDeflate(src_path, lvl) => {
-                    let (crc, comp_sz) = writer
-                        .stream_deflate_file(src_path, *lvl)
-                        .map_err(|err| format!("stream deflate error {}: {err}", src_path.display()))?;
-                    let header_z64 = e.uncomp_size >= U32_MAX || e.comp_size >= U32_MAX;
-                    writer
-                        .patch_u32_at(local_offset + 14, crc)
-                        .map_err(|err| format!("header patch error: {err}"))?;
-                    if header_z64 {
-                        // Patch Zip64 extra comp_size right after name + 4B extra hdr + 8B uncomp_size.
-                        let z64_comp_off = local_offset + 30 + e.name.len() as u64 + 4 + 8;
-                        writer.flush().map_err(|err| format!("flush error: {err}"))?;
-                        writer.file.seek(SeekFrom::Start(z64_comp_off)).map_err(|err| format!("seek error: {err}"))?;
-                        writer.file.write_all(&comp_sz.to_le_bytes()).map_err(|err| format!("patch error: {err}"))?;
-                        writer.file.seek(SeekFrom::Start(writer.pos)).map_err(|err| format!("seek error: {err}"))?;
-                    } else {
-                        writer
-                            .patch_u32_at(local_offset + 18, comp_sz as u32)
-                            .map_err(|err| format!("header patch error: {err}"))?;
-                    }
-                    (crc, comp_sz)
-                }
-            };
-            let effective_method = e.aes_actual_method.unwrap_or(e.method);
-            if opts.verbose {
-                let m = if e.is_dir {
-                    "dir"
-                } else if e.aes_actual_method.is_some() {
-                    if effective_method == 0 { "aes+st" } else { "aes+df" }
-                } else if effective_method == 0 {
-                    "store"
-                } else {
-                    "deflate"
-                };
-                println!("  [{m:<7}] {:>10} -> {:>10}  {}", e.uncomp_size, final_comp_size, e.name);
-            }
-            if e.is_dir {
-                n_dirs += 1;
-            } else {
-                n_files += 1;
-                if effective_method == 0 {
-                    n_stored += 1;
-                } else {
-                    n_deflated += 1;
-                }
-                total_uncomp += e.uncomp_size;
-                total_comp += final_comp_size;
-            }
-            records.push(CdRecord {
-                name: e.name,
-                method: e.method,
-                aes_actual_method: e.aes_actual_method,
-                crc32: final_crc,
-                comp_size: final_comp_size,
-                uncomp_size: e.uncomp_size,
-                dos_time: e.dos_time,
-                dos_date: e.dos_date,
-                local_offset,
-                is_dir: e.is_dir,
             });
+            if let Err(e) = batch_res {
+                comp_err = Some(e);
+                break;
+            }
         }
-    }
+        drop(tx);
 
-    write_central_dir(&mut writer, &records).map_err(|err| format!("write error: {err}"))?;
-    let archive_size = writer.pos();
-    // Ensure all data reaches the OS before reporting timing.
-    let _ = writer.file.flush();
-    drop(writer);
+        let write_res = writer_handle
+            .join()
+            .unwrap_or_else(|_| Err("writer thread panicked".into()));
+        if let Some(e) = comp_err {
+            return Err(e);
+        }
+        write_res
+    });
+
+    let WriteStats {
+        n_files,
+        n_dirs,
+        n_deflated,
+        n_stored,
+        total_uncomp,
+        total_comp,
+        archive_size,
+    } = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&opts.output);
+            return Err(e);
+        }
+    };
 
     if !opts.quiet {
         let elapsed = start.elapsed().as_secs_f64();

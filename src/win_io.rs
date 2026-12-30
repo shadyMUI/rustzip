@@ -526,6 +526,159 @@ pub fn create_empty_file_fast(
     write_file_fast(path_ptr, &[], skip_existing, dos_time)
 }
 
+/// Streaming Win32 file writer with `\\?\` path support, optional preallocation,
+/// 4 MiB chunked `WriteFile`, and automatic partial-file cleanup on error/drop.
+pub struct WinFastWriter {
+    handle: isize,
+    path_wide: Vec<u16>,
+    committed: bool,
+}
+
+impl WinFastWriter {
+    /// Opens/creates a file at `path_ptr` (NUL-terminated UTF-16).
+    /// Returns `Ok(None)` if `skip_existing` is true and the file already exists.
+    pub fn create_wide(
+        path_ptr: *const u16,
+        prealloc_size: Option<u64>,
+        skip_existing: bool,
+    ) -> io::Result<Option<Self>> {
+        let disp = if skip_existing { CREATE_NEW } else { CREATE_ALWAYS };
+        let h = unsafe {
+            CreateFileW(
+                path_ptr,
+                GENERIC_WRITE,
+                FILE_SHARE_ALL,
+                core::ptr::null(),
+                disp,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                0,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() } as i32;
+            if skip_existing && (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+                return Ok(None);
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+
+        if let Some(sz) = prealloc_size
+            && sz >= PREALLOC_THRESHOLD as u64
+            && sz <= i64::MAX as u64
+        {
+            let info = FileEndOfFileInfo {
+                end_of_file: sz as i64,
+            };
+            unsafe {
+                SetFileInformationByHandle(
+                    h,
+                    FILE_END_OF_FILE_INFO,
+                    &info as *const FileEndOfFileInfo as *const core::ffi::c_void,
+                    core::mem::size_of::<FileEndOfFileInfo>() as u32,
+                );
+            }
+        }
+
+        // Copy the NUL-terminated path so Drop can safely delete on abort even
+        // after the caller's reusable WidePathBuf moves on.
+        let mut len = 0usize;
+        unsafe {
+            while *path_ptr.add(len) != 0 {
+                len += 1;
+            }
+        }
+        let mut path_wide = Vec::with_capacity(len + 1);
+        unsafe {
+            path_wide.extend_from_slice(core::slice::from_raw_parts(path_ptr, len + 1));
+        }
+
+        Ok(Some(WinFastWriter {
+            handle: h,
+            path_wide,
+            committed: false,
+        }))
+    }
+
+    /// Opens/creates a file from an arbitrary `Path` (resolving to `\\?\` when possible).
+    pub fn create_path(
+        path: &Path,
+        prealloc_size: Option<u64>,
+        skip_existing: bool,
+    ) -> io::Result<Option<Self>> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let parent = abs.parent().unwrap_or_else(|| Path::new("."));
+        let fname = abs
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output file path"))?;
+        let mut wp = WidePathBuf::from_dest(parent);
+        let ptr = wp.set_rel(&fname.to_string_lossy());
+        Self::create_wide(ptr, prealloc_size, skip_existing)
+    }
+
+    /// Marks the file complete and closes its handle without deleting it.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.committed = true;
+        if self.handle != INVALID_HANDLE_VALUE {
+            let h = self.handle;
+            self.handle = INVALID_HANDLE_VALUE;
+            unsafe { CloseHandle(h) };
+        }
+        Ok(())
+    }
+}
+
+impl io::Write for WinFastWriter {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = (data.len() - off).min(WRITE_CHUNK) as u32;
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    data.as_ptr().add(off),
+                    n,
+                    &mut written,
+                    core::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+            }
+            if written == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            off += written as usize;
+        }
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for WinFastWriter {
+    fn drop(&mut self) {
+        if self.handle != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(self.handle) };
+            self.handle = INVALID_HANDLE_VALUE;
+        }
+        if !self.committed && !self.path_wide.is_empty() {
+            unsafe { DeleteFileW(self.path_wide.as_ptr()) };
+        }
+    }
+}
+
 #[inline]
 fn set_file_time_dos(h: isize, dos_date: u16, dos_time: u16) {
     if dos_date == 0 {

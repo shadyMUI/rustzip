@@ -2,12 +2,23 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ReleaseDir = Join-Path $Root "target\release"
-$CliSrc = Join-Path $ReleaseDir "rustzip.exe"
-$GuiSrc = Join-Path $ReleaseDir "rustzip-gui.exe"
+
+# Support both prebuilt GitHub Release archives (binaries next to install.ps1)
+# and source checkouts (binaries under target\release).
+if ((Test-Path (Join-Path $Root "rustzip.exe")) -and (Test-Path (Join-Path $Root "rustzip-gui.exe"))) {
+    $CliSrc = Join-Path $Root "rustzip.exe"
+    $GuiSrc = Join-Path $Root "rustzip-gui.exe"
+} else {
+    $CliSrc = Join-Path $ReleaseDir "rustzip.exe"
+    $GuiSrc = Join-Path $ReleaseDir "rustzip-gui.exe"
+}
 
 Write-Host "=== Installer rustzip ===" -ForegroundColor Cyan
 
 if (-not (Test-Path $CliSrc) -or -not (Test-Path $GuiSrc)) {
+    if (-not (Test-Path (Join-Path $Root "Cargo.toml"))) {
+        throw "Binari rustzip.exe / rustzip-gui.exe non trovati accanto a install.ps1."
+    }
     Write-Host "Compilazione binari release..."
     Push-Location $Root
     try {
