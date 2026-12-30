@@ -1,0 +1,44 @@
+[package]
+name = "rustzip"
+version = "0.1.0"
+edition = "2024"
+description = "Universal, smart, ultra-fast parallel archiver and extractor (ZIP, 7z, Zstd, XZ, BZip2, Gzip, TAR)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shadyMUI/rustzip"
+homepage = "https://github.com/shadyMUI/rustzip"
+readme = "README.md"
+keywords = ["zip", "archive", "compression", "zstd", "parallel"]
+categories = ["command-line-utilities", "compression"]
+default-run = "rustzip"
+
+[[bin]]
+name = "rustzip"
+path = "src/main.rs"
+
+[[bin]]
+name = "rustzip-gui"
+path = "src/bin/rustzip_gui.rs"
+
+[dependencies]
+aes = "0.8"
+bzip2 = "0.6"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.2"
+hmac = "0.12"
+libdeflate-sys = "1.27"
+libdeflater = "1.27"
+lzma-rust2 = "0.27"
+memmap2 = "0.9"
+pbkdf2 = "0.12"
+rayon = "1.12"
+sevenz-rust2 = { version = "0.30", features = ["deflate", "zstd"] }
+sha1 = "0.10"
+tar = "0.4"
+zstd = { version = "0.13", features = ["zstdmt"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

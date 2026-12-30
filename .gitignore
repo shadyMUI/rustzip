@@ -1,0 +1,12 @@
+/target
+/.freebuff/
+/.cargo/config.toml
+*.log
+*.tmp
+*.zip
+*.7z
+*.zst
+*.gz
+*.tar
+.DS_Store
+Thumbs.db
